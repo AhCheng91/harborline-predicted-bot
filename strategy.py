@@ -1,36 +1,20 @@
-"""HarborLine Quant — momentum signal, grading and risk rules.
+"""HarborLine Quant rule engine (pure, standard library only).
 
-Pure, standard-library-only functions shared by the live bot (bot.py) and the
-historical replay (research/replay_60d.py).  No network or file I/O here.
-
-Strategy in one paragraph
--------------------------
-Nine liquid leveraged-ETF families are scanned every session at 10:00 New York
-time.  For the bull leg of each family three directional votes are taken:
-
-    prev_oc  = prior session's open -> close return
-    gap      = today's open / prior close - 1
-    r30      = price at 10:00 / today's open - 1
-
-    z = sign(prev_oc) + sign(gap) + sign(r30)      in {-3, -1, +1, +3}
-
-|z| == 3 is a Grade A signal (all three votes agree), |z| == 1 is Grade B.
-A positive z buys the bull leg (e.g. TQQQ); a negative z buys the inverse leg
-(e.g. SQQQ).  The strongest |r30| candidate is traded.  Grade A is sized to a
-2.0x equity notional target (8 slices of 24% equity), Grade B to 1.0x
-(4 slices).  Every position carries a venue-side hard stop, a trailing stop
-once it is 2% in profit, a daily kill switch at -5% equity, and is flattened
-before the close.  See docs/STRATEGY.md.
+One decision per session, taken at 10:00 New York time. Each leveraged-ETF
+family's bull leg casts three directional votes -- the prior session's
+open->close return, today's gap against the prior close, and the first-30-minute
+return r30 -- and z = sign(prev_oc) + sign(gap) + sign(r30). When all three agree
+(|z| == 3) the family is Grade A and the bull leg is bought for z > 0 or the
+inverse leg for z < 0; a 2-to-1 majority is Grade B. Candidates are ranked by
+|r30| (then |gap|, then family) and sized into 24%-of-equity slices inside a
+venue-side 2x buying-power ceiling, with a hard stop, a trailing stop and a
+daily kill switch enforced downstream.
 """
-
-from __future__ import annotations
 
 import math
 
-SLUG = "predicted-stocks-week-01"
+COMPETITION = "predicted-stocks-week-01"
 
-# family -> (bull leg, inverse leg) — every symbol is listed on predicted.gg
-# as asset_class "stock" (verified 2026-12-26 against GET /v1/instruments).
 PAIRS = {
     "QQQ": ("TQQQ", "SQQQ"),
     "SPX": ("UPRO", "SPXU"),
@@ -43,70 +27,77 @@ PAIRS = {
     "BTC": ("BITX", "SBIT"),
 }
 
-BULL_LEGS = [p[0] for p in PAIRS.values()]
-ALL_SYMBOLS = [s for pair in PAIRS.values() for s in pair]
+BULLS = [bull for bull, _ in PAIRS.values()]
 
-# --- parameters (also the defaults of config.json) -------------------------
+ALL_SYMBOLS = [sym for pair in PAIRS.values() for sym in pair]
+
 PARAMS = {
-    "signal_time": "10:00",       # ET; last 5-minute bar used for r30
-    "slice_frac": 0.24,           # per opening order: 24% of equity (< 25% venue size_cap)
-    "sleeve_slices": 4,           # one sleeve = 4 slices = 0.96x equity notional
-    "max_sleeves": 2,             # at most two Grade-A sleeves -> 1.92x gross ceiling
-    "stop_pct": 0.05,             # initial hard stop: entry * (1 - 5%)
-    "lock_trigger": 0.02,         # arm the trailing stop after +2% high
-    "trail_pct": 0.03,            # trailing distance from the session high
-    "kill_pct": 0.05,             # flatten the day when equity is -5% vs the day's open equity
-    "pad_min_fills": 12,          # top up with tiny round trips below this many window fills
-    "pad_round_trip_usd": 2000.0, # notional of one padding round trip
-    "smoke_usd": 1000.0,          # pre-open API smoke round trip
-    "min_slice_usd": 500.0,       # never send an opening order smaller than this
-    "max_minutes_per_tick": 4.5,  # stop adding slices after this many minutes in one tick
+    "signal_time": "10:00",
+    "slice_frac": 0.24,
+    "sleeve_slices": 4,
+    "max_sleeves": 2,
+    "stop_pct": 0.05,
+    "lock_trigger": 0.02,
+    "trail_pct": 0.03,
+    "kill_pct": 0.05,
+    "pad_min_fills": 12,
+    "pad_round_trip_usd": 2000,
+    "smoke_usd": 1000,
+    "min_slice_usd": 500,
+    "max_minutes_per_tick": 4.5,
 }
 
 
-def sign(x: float) -> int:
-    """+1 for a positive reading, -1 otherwise (a flat reading votes down)."""
+def sign(x):
+    """+1 when x > 0, otherwise -1 (a flat reading votes down)."""
     return 1 if x > 0 else -1
 
 
-def floor_cent(x: float) -> float:
-    """Round a price down to the venue's 0.01 price increment."""
-    return math.floor(x * 100.0 + 1e-9) / 100.0
+def floor_cent(x):
+    """Round a price down to the venue 0.01 increment."""
+    return math.floor(x * 100.0 + 1e-6) / 100.0
 
 
-def floor_qty(qty: float, increment: float) -> float:
-    """Round a quantity down to the instrument's qty_increment."""
+def floor_qty(qty, increment):
+    """Round a quantity down to the increment; unchanged when increment <= 0."""
     if increment <= 0:
         return qty
-    steps = math.floor(qty / increment + 1e-12)
-    return steps * increment
+    return math.floor(qty / increment + 1e-9) * increment
 
 
-def grade_of(z: int) -> str:
+def grade_of(z):
+    """Grade A when all three votes agree (|z| == 3), otherwise Grade B."""
     return "A" if abs(z) == 3 else "B"
 
 
 def evaluate_family(bull, bear, daily_bull, bars_bull, signal_time="10:00"):
-    """Return one candidate dict for a family, or None if data is insufficient.
+    """Score one family from its bull leg's three votes.
 
-    daily_bull: list of (date, open, close) for COMPLETED sessions, ascending;
-                the last item is the prior session.
-    bars_bull:  list of (hhmm, open, high, low, close) 5-minute bars of the
-                current session, ET clock labels (first label "09:30").
+    daily_bull: completed sessions as (date, open, close) ascending, prior
+    session last. bars_bull: today's 5-minute bars as (hhmm, open, high, low,
+    close) with ET labels starting "09:30".
     """
-    if len(daily_bull) < 1 or not bars_bull:
+    if not daily_bull or not bars_bull:
         return None
-    prev_date, prev_open, prev_close = daily_bull[-1]
+
+    prior_session, prev_open, prev_close = daily_bull[-1]
     if not prev_open or not prev_close:
         return None
+
     today_open = bars_bull[0][1]
     if not today_open:
         return None
-    window = [b for b in bars_bull if b[0] <= signal_time]
-    if not window:
-        return None
-    reading = window[-1][4]
-    if not reading:
+
+    reading_time = None
+    reading = None
+    for label, _o, _h, _l, close in bars_bull:
+        if label <= signal_time:
+            reading_time = label
+            reading = close
+        else:
+            break
+
+    if reading_time is None or not reading:
         return None
 
     prev_oc = prev_close / prev_open - 1.0
@@ -114,12 +105,13 @@ def evaluate_family(bull, bear, daily_bull, bars_bull, signal_time="10:00"):
     r30 = reading / today_open - 1.0
     z = sign(prev_oc) + sign(gap) + sign(r30)
     symbol = bull if z > 0 else bear
+
     return {
-        "family": None,  # filled by the caller
+        "family": None,
         "bull": bull,
         "bear": bear,
         "symbol": symbol,
-        "side": "long_bull" if z > 0 else "long_inverse",
+        "side": "buy",
         "z": z,
         "grade": grade_of(z),
         "prev_oc": prev_oc,
@@ -128,16 +120,13 @@ def evaluate_family(bull, bear, daily_bull, bars_bull, signal_time="10:00"):
         "prev_close": prev_close,
         "today_open": today_open,
         "reading": reading,
-        "reading_time": window[-1][0],
-        "prior_session": prev_date,
+        "reading_time": reading_time,
+        "prior_session": prior_session,
     }
 
 
 def rank_candidates(candidates):
-    """Rank by |r30| (the strongest first-half-hour impulse first).
-
-    Ties break on |gap| then family name so the ordering is deterministic.
-    """
+    """Strongest |r30| first, ties on |gap|, then family name."""
     return sorted(
         candidates,
         key=lambda c: (-abs(c["r30"]), -abs(c["gap"]), c["family"]),
@@ -145,86 +134,98 @@ def rank_candidates(candidates):
 
 
 def plan_for_day(ranked, equity, params=None):
-    """Pick the day's trade(s) from the ranked candidates.
+    """Turn ranked candidates into today's sleeves.
 
-    Grade A (at least one |z| == 3 candidate): every Grade A family among the
-    top two by |r30| gets one 0.96x equity sleeve (max 1.92x gross, inside the
-    venue's 2x buying power).
-    Grade B (no Grade A candidate): one 0.96x sleeve on the top-ranked family.
-    Returns {"grade", "legs", "target_notional", "slice_notional"} or None.
+    With at least one Grade A candidate the top two Grade-A families each get
+    one sleeve (4 slices of 24% equity = 0.96x each, 1.92x ceiling); with none,
+    the top-ranked family gets one sleeve.
     """
+    if not ranked or equity <= 0:
+        return None
+
     p = dict(PARAMS)
     if params:
         p.update(params)
-    if not ranked or equity <= 0:
-        return None
-    slice_notional = equity * p["slice_frac"]
-    sleeve = slice_notional * p["sleeve_slices"]  # 0.96 x equity
+
+    slice_notional = p["slice_frac"] * equity
+    target_notional = p["sleeve_slices"] * slice_notional
+
     grade_a = [c for c in ranked if c["grade"] == "A"]
     if grade_a:
-        chosen = grade_a[:p["max_sleeves"]]
+        legs = grade_a[: p["max_sleeves"]]
         grade = "A"
     else:
-        chosen = ranked[:1]
+        legs = [ranked[0]]
         grade = "B"
-    legs = []
-    for c in chosen:
+
+    out_legs = []
+    for c in legs:
         leg = dict(c)
-        leg["target_notional"] = min(sleeve, equity * 1.92)
+        leg["target_notional"] = target_notional
         leg["n_slices"] = p["sleeve_slices"]
-        legs.append(leg)
-    return {"grade": grade, "legs": legs,
-            "target_notional": sum(l["target_notional"] for l in legs),
-            "slice_notional": slice_notional}
+        out_legs.append(leg)
+
+    return {
+        "grade": grade,
+        "legs": out_legs,
+        "target_notional": target_notional * len(out_legs),
+        "slice_notional": slice_notional,
+    }
 
 
-def initial_stop(avg_entry: float, params=None) -> float:
+def initial_stop(avg_entry, params=None):
+    """Hard stop below average cost, floored to the cent."""
     p = dict(PARAMS)
     if params:
         p.update(params)
     return floor_cent(avg_entry * (1.0 - p["stop_pct"]))
 
 
-def next_stop(avg_entry: float, high_since_entry: float, current_stop: float,
-              current_price: float, params=None) -> float:
-    """Trailing stop: ratchet up only, never above current_price * 0.99."""
+def next_stop(avg_entry, high_since_entry, current_stop, current_price, params=None):
+    """Ratchet the trailing stop up once the session high reaches the lock
+    trigger above average cost, never down, never above 0.99 x current price."""
     p = dict(PARAMS)
     if params:
         p.update(params)
-    stop = current_stop if current_stop and current_stop > 0 else initial_stop(avg_entry, p)
+
     if high_since_entry >= avg_entry * (1.0 + p["lock_trigger"]):
-        trailed = floor_cent(high_since_entry * (1.0 - p["trail_pct"]))
-        ceiling = floor_cent(current_price * 0.99)
-        trailed = min(trailed, ceiling)
-        if trailed > stop:
-            stop = trailed
+        candidate = floor_cent(high_since_entry * (1.0 - p["trail_pct"]))
+    else:
+        candidate = current_stop
+
+    stop = max(current_stop, candidate)
+    stop = min(stop, floor_cent(current_price * 0.99))
     return floor_cent(stop)
 
 
-def kill_switch_hit(equity: float, day_open_equity: float, params=None) -> bool:
+def kill_switch_hit(equity, day_open_equity, params=None):
+    """True when the day's equity has fallen to the kill threshold from the
+    day's opening equity."""
     p = dict(PARAMS)
     if params:
         p.update(params)
-    return bool(day_open_equity > 0 and equity <= day_open_equity * (1.0 - p["kill_pct"]))
+    return equity <= day_open_equity * (1.0 - p["kill_pct"])
 
 
-def slices_remaining(position_notional: float, target_notional: float, equity: float,
-                     params=None) -> float:
-    """Dollar notional still to buy (0 when the target is reached)."""
-    p = dict(PARAMS)
-    if params:
-        p.update(params)
-    remaining = target_notional - position_notional
-    floor_ = equity * 0.02
-    return remaining if remaining >= floor_ else 0.0
-
-
-def order_qty(notional: float, price: float, min_qty: float = 0.0,
-              qty_increment: float = 1e-9) -> float:
-    """Convert a dollar notional into a venue quantity (rounded down)."""
-    if price <= 0 or notional <= 0:
+def slices_remaining(position_notional, target_notional, equity, params=None):
+    """Dollar notional still to buy for a leg; zero once the remainder is
+    inside the 2%-of-equity floor."""
+    remainder = target_notional - position_notional
+    if remainder <= 0 or remainder < equity * 0.02:
         return 0.0
-    q = floor_qty(notional / price, qty_increment)
-    if q < min_qty:
+    return remainder
+
+
+def order_qty(notional, price, min_qty=0.0, qty_increment=1e-9):
+    """Dollar notional to a venue quantity rounded down to the increment; zero
+    when it lands below min_qty or the inputs are not positive."""
+    if notional <= 0 or price <= 0:
         return 0.0
-    return q
+    raw = notional / price
+    if qty_increment > 0:
+        qty = math.floor(raw / qty_increment + 1e-9) * qty_increment
+    else:
+        qty = raw
+    if qty < min_qty:
+        return 0.0
+    return qty

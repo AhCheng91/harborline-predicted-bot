@@ -1,29 +1,34 @@
-"""Sandbox entrypoint for predicted-stocks-week-01 (program/v1, Python 3.13, stdlib only).
+"""Sandbox entrypoint: hand in the signed bind receipt.
 
-Copies PREDICTED.json from the repository root (/bot) to /output/PREDICTED.json.
-The live strategy runs on the entrant's own infrastructure (bot.py); this
-sandbox program only hands in the signed bind receipt.
+This program does nothing but copy the signed bind-by-receipt file
+PREDICTED.json from the mounted source directory to the output directory. The
+live strategy runs on the entrant's own infrastructure (bot.py) against
+https://api.predicted.gg; the sandbox is network-isolated and only needs to
+reproduce this one file byte-identically so the grader can verify the receipt.
 """
 
-from __future__ import annotations
-
 import os
-from pathlib import Path
 import shutil
 import sys
 
 
 def main() -> int:
-    bot_dir = Path(os.environ.get("MAKEFUN_BOT_DIR", "/bot"))
-    output_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
-    output_dir.mkdir(parents=True, exist_ok=True)
-    src = bot_dir / "PREDICTED.json"
-    dst = output_dir / "PREDICTED.json"
+    src_dir = os.environ.get("MAKEFUN_BOT_DIR", "/bot")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+
+    src = os.path.join(src_dir, "PREDICTED.json")
+
     try:
+        if not (os.path.exists(src) and os.path.isfile(src)):
+            print(f"PREDICTED.json not found at {src}", file=sys.stderr)
+            return 1
+        os.makedirs(out_dir, exist_ok=True)
+        dst = os.path.join(out_dir, "PREDICTED.json")
         shutil.copyfile(src, dst)
     except OSError as exc:
-        print(f"PREDICTED.json could not be copied from {bot_dir}: {exc}", file=sys.stderr)
+        print(f"failed to copy PREDICTED.json from {src_dir}: {exc}", file=sys.stderr)
         return 1
+
     return 0
 
 

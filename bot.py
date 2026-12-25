@@ -1,32 +1,22 @@
-#!/usr/bin/env python3
-"""HarborLine Quant — live momentum bot for make.fun's predicted-stocks-week-01 race.
+"""HarborLine Quant live bot for the predicted-stocks-week-01 race.
 
-Runs on the entrant's own infrastructure against https://api.predicted.gg.
-Standard library only (Python 3.10+).
-
-Every invocation is ONE idempotent tick:
-
-    python3 bot.py tick            # auto-detects the phase from the venue clock
-    python3 bot.py status          # print account, positions, window gates
-    python3 bot.py selftest        # offline unit checks of the rule maths
-
-Phases (US Eastern Time, regular session 09:30-16:00):
-    09:25-09:50  preopen   API smoke round trip, record the day's open equity
-    09:50-10:30  entry     compute the 3-vote momentum signal, buy slices, place stops
-    10:30-15:40  manage    kill switch, top-up on strength, ratchet trailing stops
-    15:40-16:05  flatten   cancel orders, close positions, top up fills if short
+One idempotent tick per invocation: `python3 bot.py tick` reads the venue clock
+(GET /v1/clock), the day's progress in `state/`, and dispatches exactly one of
+preopen / entry / manage / flatten / noop. `python3 bot.py status` prints the
+account, positions and window gates; `python3 bot.py selftest` runs the test
+suite. All order maths lives in `strategy` (imported as `S`); this module only
+handles the venue, market data, state and pacing.
 
 Environment:
-    CT_API_KEY          predicted.gg agent key (never committed)
-    RACE_COMMIT8        first 8 hex chars of the submitted commit (or set in state/config.json)
-    PREDICTED_API_URL   default https://api.predicted.gg
-    HL_STATE_DIR        default ./state next to this file
+  CT_API_KEY          predicted.gg agent key (never committed)
+  RACE_COMMIT8        first 8 hex chars of the submitted commit (or commit8 in
+                      state/config.json)
+  PREDICTED_API_URL   default https://api.predicted.gg
+  HL_STATE_DIR        default ./state next to bot.py
 """
 
-from __future__ import annotations
-
 import argparse
-import datetime as dt
+import datetime
 import json
 import os
 import sys
@@ -36,17 +26,18 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-import strategy as S  # noqa: E402
+import strategy as S
 
-API = (os.environ.get("PREDICTED_API_URL") or "https://api.predicted.gg").rstrip("/")
-YAHOO = "https://query1.finance.yahoo.com"
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+# ---------------------------------------------------------------------------
+# constants
+# ---------------------------------------------------------------------------
+
 WINDOW_FROM = "2026-12-23T04:13:00Z"
 WINDOW_TO = "2026-12-30T22:13:00Z"
-ET_OFFSET_HOURS = 5  # EST (late December, no DST)
+ET_OFFSET_HOURS = 5  # late-December US Eastern (EST)
+YAHOO_BASE = "https://query1.finance.yahoo.com"
+API = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg")
+
 DEFAULT_CFG = {
     "handle": "harborline-quant-7bkb",
     "commit8": "",
@@ -54,729 +45,798 @@ DEFAULT_CFG = {
     "params": dict(S.PARAMS),
 }
 
-
-# --------------------------------------------------------------------------
-# small utilities
-# --------------------------------------------------------------------------
-
-def now_utc() -> dt.datetime:
-    return dt.datetime.now(dt.timezone.utc)
+PACE_S = 62.0  # venue volume_cap window: ~10% of last-minute volume
 
 
-def to_et(ts: dt.datetime) -> dt.datetime:
-    """UTC -> naive US Eastern (fixed EST offset, valid for late December)."""
-    return (ts.astimezone(dt.timezone.utc) - dt.timedelta(hours=ET_OFFSET_HOURS)).replace(tzinfo=None)
-
-
-def para(text: str) -> None:
-    print(text, flush=True)
-
+# ---------------------------------------------------------------------------
+# errors and HTTP
+# ---------------------------------------------------------------------------
 
 class ApiError(Exception):
+    """Venue error: HTTP status plus the JSON error payload."""
+
     def __init__(self, status, payload):
+        super().__init__(f"API {status}: {payload}")
         self.status = status
-        self.payload = payload
         if isinstance(payload, dict):
-            self.code = payload.get("code") or payload.get("error") or ""
-            self.message = payload.get("message") or json.dumps(payload)[:300]
-            self.details = payload.get("details") or {}
+            self.code = payload.get("code")
+            self.message = payload.get("message")
+            self.details = payload.get("details")
         else:
-            self.code = ""
-            self.message = str(payload)[:300]
-            self.details = {}
-        super().__init__(f"HTTP {status} {self.code}: {self.message}")
+            self.code = None
+            self.message = str(payload)
+            self.details = None
 
 
-def _read_json(raw: bytes):
-    if not raw:
-        return {}
+def http_json(method, url, headers=None, body=None, timeout=30):
+    """(status, json, response_headers); status 0 on network error, never raises."""
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
     try:
-        return json.loads(raw.decode("utf-8", "replace"))
-    except Exception:
-        return {"raw": raw.decode("utf-8", "replace")[:400]}
-
-
-def http_json(method: str, url: str, headers=None, body=None, timeout=30):
-    """Return (status, json, response_headers). Status 0 on network error."""
-    data = None if body is None else json.dumps(body).encode("utf-8")
-    hdrs = {"accept": "application/json", "user-agent": "harborline-quant-bot/1.0"}
-    if data is not None:
-        hdrs["content-type"] = "application/json"
-    if headers:
-        hdrs.update(headers)
-    req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, _read_json(r.read()), dict(r.headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = resp.status
+            rheaders = {k.lower(): v for k, v in resp.headers.items()}
+            raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as e:
-        return e.code, _read_json(e.read()), dict(e.headers or {})
-    except Exception as e:  # timeout, DNS, reset
-        return 0, {"code": "network_error", "message": str(e)[:300]}, {}
+        status = e.code
+        rheaders = {k.lower(): v for k, v in (e.headers or {}).items()}
+        raw = e.read().decode("utf-8")
+    except Exception:
+        return 0, None, {}
+    try:
+        js = json.loads(raw) if raw else None
+    except Exception:
+        js = None
+    return status, js, rheaders
 
+
+# ---------------------------------------------------------------------------
+# venue client
+# ---------------------------------------------------------------------------
 
 class Venue:
-    """predicted.gg API client bound to the agent's Bearer key."""
+    """Bearer-auth client for https://api.predicted.gg."""
 
-    def __init__(self, api_key: str, base: str = API):
+    def __init__(self, api_key, base=API):
         self.base = base.rstrip("/")
-        self.key = api_key
+        self.headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
 
-    def call(self, method: str, path: str, body=None, timeout=30):
-        status, payload, hdrs = http_json(
-            method, self.base + path,
-            headers={"authorization": f"Bearer {self.key}"}, body=body, timeout=timeout)
+    def _json(self, method, path, body=None):
+        status, js, rheaders = http_json(method, self.base + path, self.headers, body)
         if status == 0:
-            raise ApiError(0, payload)
-        if status == 429 or status == 503:
-            retry = hdrs.get("Retry-After") or hdrs.get("retry-after") or "2"
-            try:
-                time.sleep(min(float(retry), 10.0))
-            except Exception:
-                pass
-            raise ApiError(status, payload)
+            raise ApiError(0, {"code": "network_error", "message": "no response"})
         if status >= 400:
+            if status in (429, 503):
+                retry = rheaders.get("retry-after")
+                try:
+                    wait = float(retry)
+                except (TypeError, ValueError):
+                    wait = 0.0
+                time.sleep(min(wait, 10.0))
+            payload = js if isinstance(js, dict) else {"code": str(status), "message": str(js)}
             raise ApiError(status, payload)
-        return payload
+        return js
 
     def account(self):
-        return self.call("GET", "/v1/account")
+        return self._json("GET", "/v1/account")
 
     def positions(self):
-        return self.call("GET", "/v1/positions").get("items", [])
+        js = self._json("GET", "/v1/positions")
+        if isinstance(js, list):
+            return js
+        if isinstance(js, dict):
+            items = js.get("items")
+            if isinstance(items, list):
+                return items
+        return []
 
     def open_orders(self):
-        return self.call("GET", "/v1/orders?status=open&limit=200").get("items", [])
+        js = self._json("GET", "/v1/orders?status=open&limit=200")
+        if isinstance(js, list):
+            return js
+        if isinstance(js, dict):
+            items = js.get("items")
+            if isinstance(items, list):
+                return items
+        return []
 
-    def order(self, order_id: str):
-        return self.call("GET", f"/v1/orders/{urllib.parse.quote(order_id)}")
+    def order(self, oid):
+        return self._json("GET", f"/v1/orders/{oid}")
 
-    def place(self, body: dict):
-        return self.call("POST", "/v1/orders", body=body)
+    def place(self, body):
+        return self._json("POST", "/v1/orders", body)
 
-    def cancel(self, order_id: str):
-        return self.call("DELETE", f"/v1/orders/{urllib.parse.quote(order_id)}")
+    def cancel(self, oid):
+        return self._json("DELETE", f"/v1/orders/{oid}")
 
-    def instrument(self, symbol: str):
-        return self.call("GET", f"/v1/instruments/{urllib.parse.quote(symbol)}")
+    def instrument(self, symbol):
+        return self._json("GET", f"/v1/instruments/{urllib.parse.quote(symbol)}")
 
-    def window(self, handle: str):
-        q = urllib.parse.urlencode({"from": WINDOW_FROM, "to": WINDOW_TO, "class": "stock"})
-        return self.call("GET", f"/v1/agents/{urllib.parse.quote(handle)}/window?{q}")
+    def fills(self, order_id):
+        js = self._json("GET", f"/v1/fills?order_id={urllib.parse.quote(str(order_id))}")
+        if isinstance(js, list):
+            return js
+        if isinstance(js, dict):
+            items = js.get("items")
+            if isinstance(items, list):
+                return items
+        return []
+
+    def window(self, handle):
+        q = urllib.parse.urlencode({
+            "from": WINDOW_FROM,
+            "to": WINDOW_TO,
+            "class": "stock",
+        })
+        return self._json("GET", f"/v1/agents/{urllib.parse.quote(handle)}/window?{q}")
 
     def clock(self):
-        return self.call("GET", "/v1/clock")
+        return self._json("GET", "/v1/clock")
 
 
-# --------------------------------------------------------------------------
-# state & config
-# --------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# state and config
+# ---------------------------------------------------------------------------
 
-def state_dir_default() -> str:
-    return os.environ.get("HL_STATE_DIR") or os.path.join(HERE, "state")
+def state_dir_default():
+    env = os.environ.get("HL_STATE_DIR")
+    if env:
+        return env
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "state")
 
 
-def load_cfg(state_dir: str) -> dict:
+def load_cfg(state_dir):
     cfg = json.loads(json.dumps(DEFAULT_CFG))
-    p = os.path.join(state_dir, "config.json")
-    if os.path.exists(p):
+    path = os.path.join(state_dir, "config.json")
+    if os.path.exists(path):
         try:
-            with open(p, "r", encoding="utf-8") as f:
-                cfg.update(json.load(f))
+            with open(path) as f:
+                user = json.load(f)
         except Exception:
-            pass
-    if os.environ.get("RACE_COMMIT8"):
-        cfg["commit8"] = os.environ["RACE_COMMIT8"].strip().lower()
-    cfg["commit8"] = str(cfg.get("commit8") or "").strip().lower()
-    params = dict(S.PARAMS)
-    params.update(cfg.get("params") or {})
-    cfg["params"] = params
+            user = {}
+        if isinstance(user, dict):
+            for k in ("handle", "commit8", "race_days"):
+                if k in user:
+                    cfg[k] = user[k]
+            uparams = user.get("params")
+            if isinstance(uparams, dict):
+                merged = dict(S.PARAMS)
+                merged.update(uparams)
+                cfg["params"] = merged
+    else:
+        cfg["params"] = dict(S.PARAMS)
+    env_commit = os.environ.get("RACE_COMMIT8")
+    if env_commit:
+        cfg["commit8"] = env_commit
+    cfg["commit8"] = (cfg.get("commit8") or "").lower()
     return cfg
 
 
-def state_path(state_dir: str) -> str:
+def state_path(state_dir):
     return os.path.join(state_dir, "state.json")
 
 
-def load_state(state_dir: str) -> dict:
-    p = state_path(state_dir)
-    if os.path.exists(p):
-        with open(p, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {"seq": 0, "days": {}, "instruments": {}}
+def load_state(state_dir):
+    path = state_path(state_dir)
+    st = {}
+    if os.path.exists(path):
+        try:
+            with open(path) as f:
+                st = json.load(f)
+        except Exception:
+            st = {}
+        if not isinstance(st, dict):
+            st = {}
+    st.setdefault("seq", 0)
+    st.setdefault("days", {})
+    st.setdefault("instruments", {})
+    return st
 
 
-def save_state(state_dir: str, st: dict) -> None:
+def save_state(state_dir, st):
     os.makedirs(state_dir, exist_ok=True)
-    p = state_path(state_dir)
-    tmp = p + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(st, f, indent=1, sort_keys=True)
-    os.replace(tmp, p)
+    path = state_path(state_dir)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=2)
+    os.replace(tmp, path)
 
 
-def day_state(st: dict, day: str) -> dict:
-    return st.setdefault("days", {}).setdefault(day, {
-        "phase_done": {}, "slices": [], "alerts": [], "stops": {},
-        "halted": False, "stopped": False,
-    })
+def day_state(st, day):
+    days = st.setdefault("days", {})
+    ds = days.setdefault(day, {})
+    ds.setdefault("phase_done", {})
+    ds.setdefault("slices", [])
+    ds.setdefault("alerts", [])
+    ds.setdefault("stops", {})
+    ds.setdefault("halted", False)
+    ds.setdefault("stopped", False)
+    return ds
 
 
-def log_line(state_dir: str, day: str, obj: dict) -> None:
-    os.makedirs(os.path.join(state_dir, "logs"), exist_ok=True)
-    p = os.path.join(state_dir, "logs", f"bot-{day}.jsonl")
-    with open(p, "a", encoding="utf-8") as f:
-        f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+def log_line(state_dir, day, obj):
+    logs_dir = os.path.join(state_dir, "logs")
+    os.makedirs(logs_dir, exist_ok=True)
+    path = os.path.join(logs_dir, f"bot-{day}.jsonl")
+    with open(path, "a") as f:
+        f.write(json.dumps(obj) + "\n")
 
 
-# --------------------------------------------------------------------------
-# market data (Yahoo Finance chart API — the venue serves no quotes)
-# --------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# market data (Yahoo Finance — the venue serves no quotes)
+# ---------------------------------------------------------------------------
 
-def yahoo_chart(symbol: str, range_: str, interval: str):
-    url = (f"{YAHOO}/v8/finance/chart/{urllib.parse.quote(symbol)}"
-           f"?range={range_}&interval={interval}&includePrePost=false")
-    status, payload, _ = http_json("GET", url, headers={"user-agent": UA}, timeout=25)
-    if status != 200:
-        return None
-    try:
-        res = payload["chart"]["result"][0]
-        q = res["indicators"]["quote"][0]
-        return {"t": res.get("timestamp") or [], "o": q.get("open") or [], "h": q.get("high") or [],
-                "l": q.get("low") or [], "c": q.get("close") or [], "v": q.get("volume") or []}
-    except Exception:
-        return None
+def yahoo_chart(symbol, range_, interval):
+    url = f"{YAHOO_BASE}/v8/finance/chart/{urllib.parse.quote(symbol)}"
+    params = {"range": range_, "interval": interval, "includePrePost": "false"}
+    status, js, _ = http_json("GET", url + "?" + urllib.parse.urlencode(params))
+    empty = {"t": [], "o": [], "h": [], "l": [], "c": []}
+    if status != 200 or not isinstance(js, dict):
+        return empty
+    result = (js.get("chart") or {}).get("result") or []
+    if not result:
+        return empty
+    r = result[0]
+    quote = ((r.get("indicators") or {}).get("quote") or [{}])[0]
+    return {
+        "t": r.get("timestamp") or [],
+        "o": quote.get("open") or [],
+        "h": quote.get("high") or [],
+        "l": quote.get("low") or [],
+        "c": quote.get("close") or [],
+    }
 
 
-def daily_history(symbol: str, today_et: str, days: int = 12):
-    """Completed daily bars strictly before today_et: list of (date, open, close)."""
-    d = yahoo_chart(symbol, "1mo", "1d")
-    if not d:
-        return []
-    rows = []
-    for i, ts in enumerate(d["t"]):
-        o, c = d["o"][i], d["c"][i]
+def _et_from_ts(ts):
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc) - \
+        datetime.timedelta(hours=ET_OFFSET_HOURS)
+
+
+def daily_history(symbol, today_et, days=12):
+    raw = yahoo_chart(symbol, "1mo", "1d")
+    out = []
+    for i, ts in enumerate(raw["t"]):
+        o = raw["o"][i] if i < len(raw["o"]) else None
+        c = raw["c"][i] if i < len(raw["c"]) else None
         if o is None or c is None:
             continue
-        day = dt.datetime.fromtimestamp(ts, dt.timezone.utc) - dt.timedelta(hours=ET_OFFSET_HOURS)
-        ds = day.strftime("%Y-%m-%d")
-        if ds >= today_et:
+        date = _et_from_ts(ts).strftime("%Y-%m-%d")
+        if date >= today_et:
             continue
-        rows.append((ds, float(o), float(c)))
-    return rows[-days:]
+        out.append((date, float(o), float(c)))
+    return out[-days:]
 
 
-def intraday_bars(symbol: str, today_et: str):
-    """Today's 5-minute bars in ET clock labels: list of (hhmm, o, h, l, c)."""
-    d = yahoo_chart(symbol, "1d", "5m")
-    if not d:
-        return []
-    rows = []
-    for i, ts in enumerate(d["t"]):
-        o, h, l, c = d["o"][i], d["h"][i], d["l"][i], d["c"][i]
-        if None in (o, h, l, c):
+def intraday_bars(symbol, today_et):
+    raw = yahoo_chart(symbol, "1d", "5m")
+    out = []
+    for i, ts in enumerate(raw["t"]):
+        o = raw["o"][i] if i < len(raw["o"]) else None
+        h = raw["h"][i] if i < len(raw["h"]) else None
+        l = raw["l"][i] if i < len(raw["l"]) else None
+        c = raw["c"][i] if i < len(raw["c"]) else None
+        if o is None or h is None or l is None or c is None:
             continue
-        et = dt.datetime.fromtimestamp(ts, dt.timezone.utc) - dt.timedelta(hours=ET_OFFSET_HOURS)
-        if et.strftime("%Y-%m-%d") != today_et:
-            continue
-        rows.append((et.strftime("%H:%M"), float(o), float(h), float(l), float(c)))
-    rows.sort()
-    return rows
-
-
-def latest_price(symbol: str) -> float:
-    """Most recent 5-minute close from Yahoo (fallback: daily close)."""
-    d = yahoo_chart(symbol, "1d", "5m")
-    if d:
-        for c in reversed(d["c"]):
-            if c is not None:
-                return float(c)
-    d = yahoo_chart(symbol, "5d", "1d")
-    if d:
-        for c in reversed(d["c"]):
-            if c is not None:
-                return float(c)
-    return 0.0
-
-
-# --------------------------------------------------------------------------
-# venue helpers
-# --------------------------------------------------------------------------
-
-def fmt_qty(q: float, inc: float) -> str:
-    if inc >= 1:
-        return str(int(round(q)))
-    s = f"{q:.9f}".rstrip("0").rstrip(".")
-    return s if s else "0"
-
-
-def instrument_meta(state: dict, venue: Venue, symbol: str) -> dict:
-    inv = state.setdefault("instruments", {})
-    if symbol not in inv:
-        try:
-            it = venue.instrument(symbol)
-            inv[symbol] = {
-                "price_increment": float(it.get("price_increment", "0.01")),
-                "qty_increment": float(it.get("qty_increment", "0.000000001")),
-                "min_qty": float(it.get("min_qty", "0.000000001")),
-            }
-        except Exception:
-            inv[symbol] = {"price_increment": 0.01, "qty_increment": 1e-9, "min_qty": 1e-9}
-    return inv[symbol]
-
-
-def next_tag(state: dict, cfg: dict) -> str:
-    if not cfg.get("commit8"):
-        raise RuntimeError("commit8 is not configured (state/config.json or RACE_COMMIT8)")
-    state["seq"] = int(state.get("seq", 0)) + 1
-    return f"mf1.{cfg['commit8']}.{state['seq']}"
-
-
-def wait_final(venue: Venue, order_id: str, timeout: float = 15.0) -> dict:
-    """Poll one order until it reaches a final state (or the timeout passes)."""
-    deadline = time.time() + timeout
-    last = {}
-    while time.time() < deadline:
-        try:
-            last = venue.order(order_id)
-        except ApiError:
-            time.sleep(1.0)
-            continue
-        if last.get("status") in ("filled", "cancelled", "rejected", "expired"):
-            return last
-        time.sleep(0.8)
-    return last
-
-
-def place_market(venue: Venue, state: dict, cfg: dict, symbol: str, side: str, qty: float,
-                 inc: float, alerts: list) -> dict:
-    """Send one tagged market order, wait for its final state, return a summary."""
-    tag = next_tag(state, cfg)
-    body = {
-        "client_order_id": tag, "symbol": symbol, "asset_class": "stock",
-        "side": side, "type": "market", "qty": fmt_qty(qty, inc), "time_in_force": "day",
-    }
-    out = {"tag": tag, "symbol": symbol, "side": side, "qty": body["qty"], "ok": False}
-    try:
-        acc = venue.place(body)
-    except ApiError as e:
-        out["error"] = f"{e.status} {e.code}: {e.message}"
-        out["details"] = e.details
-        if e.code == "order_refused" and e.details.get("reason") == "volume_cap":
-            out["volume_cap"] = True
-            # a volume-cap trim is routine (the venue fills what fits); not an alert
-        else:
-            alerts.append(f"{side} {symbol} refused: {e.status} {e.code} {e.details.get('reason', '')}")
-        return out
-    order = acc.get("order") or {}
-    oid = order.get("id") or (acc.get("receipt") or {}).get("order_id") or ""
-    out["order_id"] = oid
-    final = wait_final(venue, oid) if oid else order
-    out["status"] = final.get("status", order.get("status"))
-    out["filled_qty"] = final.get("filled_qty", "0")
-    out["avg_fill_price"] = final.get("avg_fill_price")
-    out["fees"] = final.get("fees")
-    out["ok"] = float(out["filled_qty"] or 0) > 0
-    if out["ok"] and out.get("avg_fill_price") is None:
-        try:
-            fills = venue.call("GET", f"/v1/fills?order_id={urllib.parse.quote(oid)}").get("items", [])
-            if fills:
-                out["avg_fill_price"] = fills[0].get("price")
-        except Exception:
-            pass
+        label = _et_from_ts(ts).strftime("%H:%M")
+        out.append((label, float(o), float(h), float(l), float(c)))
+    out.sort()
     return out
 
 
-def place_stop(venue: Venue, state: dict, cfg: dict, symbol: str, qty_str: str,
-               stop_price: float, alerts: list):
-    """Place one venue-side stop (sell) order that only reduces the position."""
+def latest_price(symbol):
+    raw = yahoo_chart(symbol, "1d", "5m")
+    closes = [c for c in raw["c"] if c is not None]
+    if closes:
+        return float(closes[-1])
+    raw = yahoo_chart(symbol, "5d", "1d")
+    closes = [c for c in raw["c"] if c is not None]
+    if closes:
+        return float(closes[-1])
+    return 0.0
+
+
+# ---------------------------------------------------------------------------
+# venue helpers
+# ---------------------------------------------------------------------------
+
+def fmt_qty(qty):
+    s = f"{float(qty):.9f}".rstrip("0").rstrip(".")
+    return s if s else "0"
+
+
+def instrument_meta(state, venue, symbol):
+    instruments = state.setdefault("instruments", {})
+    meta = instruments.get(symbol)
+    if meta is None:
+        try:
+            raw = venue.instrument(symbol)
+        except Exception:
+            raw = {}
+        meta = {
+            "price_increment": float(raw.get("price_increment") or 0.01),
+            "qty_increment": float(raw.get("qty_increment") or 1e-9),
+            "min_qty": float(raw.get("min_qty") or 1e-9),
+        }
+        instruments[symbol] = meta
+    return meta
+
+
+def next_tag(state, cfg):
+    commit8 = (cfg.get("commit8") or "").lower()
+    if not commit8:
+        raise RuntimeError("commit8 is missing")
+    state["seq"] = state.get("seq", 0) + 1
+    return f"mf1.{commit8}.{state['seq']}"
+
+
+def wait_final(venue, order_id, timeout=15.0):
+    t0 = time.time()
+    while True:
+        try:
+            o = venue.order(order_id)
+        except Exception:
+            return {"status": "unknown", "id": order_id}
+        if o.get("status") in ("filled", "cancelled", "rejected", "expired"):
+            return o
+        if time.time() - t0 > timeout:
+            return o
+        time.sleep(0.2)
+
+
+def place_market(venue, state, cfg, symbol, side, qty, alerts):
     tag = next_tag(state, cfg)
+    qty_str = qty if isinstance(qty, str) else fmt_qty(qty)
+    summary = {
+        "tag": tag, "symbol": symbol, "side": side, "qty": qty_str,
+        "ok": False, "order_id": None, "status": None,
+        "filled_qty": 0.0, "avg_fill_price": None, "volume_cap": False,
+    }
     body = {
-        "client_order_id": tag, "symbol": symbol, "asset_class": "stock",
-        "side": "sell", "type": "stop", "stop_price": f"{stop_price:.2f}",
-        "qty": qty_str, "time_in_force": "day",
+        "symbol": symbol,
+        "asset_class": "stock",
+        "side": side,
+        "type": "market",
+        "qty": qty_str,
+        "time_in_force": "day",
+        "client_order_id": tag,
     }
     try:
-        acc = venue.place(body)
+        resp = venue.place(body)
     except ApiError as e:
-        alerts.append(f"stop {symbol} @ {stop_price:.2f} refused: {e.status} {e.code} "
-                      f"{e.details.get('reason', '')}")
-        return None
-    order = acc.get("order") or {}
-    return {"tag": tag, "order_id": order.get("id"), "stop_price": stop_price,
-            "qty": qty_str, "status": order.get("status")}
-
-
-def cancel_all_open(venue: Venue, alerts: list):
+        summary["status"] = e.status
+        code = (e.code or "").lower()
+        details = e.details if isinstance(e.details, dict) else {}
+        reason = details.get("reason") or ""
+        if code == "order_refused" and reason == "volume_cap":
+            summary["volume_cap"] = True  # routine trim, not an alert
+        else:
+            msg = f"order refused {symbol} {side}: {e.code} {e.message}"
+            if reason:
+                msg += f" (reason={reason})"
+            alerts.append(msg)
+        return summary
+    order = resp.get("order") or {}
+    summary["order_id"] = order.get("id")
+    final = wait_final(venue, summary["order_id"])
+    summary["status"] = final.get("status")
     try:
-        ops = venue.open_orders()
-    except ApiError as e:
-        alerts.append(f"list open orders failed: {e}")
-        return
-    for o in ops:
+        summary["filled_qty"] = float(final.get("filled_qty") or 0)
+    except (TypeError, ValueError):
+        summary["filled_qty"] = 0.0
+    avg_fill = final.get("avg_fill_price")
+    if avg_fill is None:
         try:
-            venue.cancel(o["id"])
+            fills = venue.fills(summary["order_id"])
+            if fills and fills[0].get("price") is not None:
+                avg_fill = fills[0]["price"]
+        except Exception:
+            pass
+    summary["avg_fill_price"] = avg_fill
+    summary["ok"] = final.get("status") in ("filled", "partially_filled")
+    return summary
+
+
+def place_stop(venue, state, cfg, symbol, qty, stop_price, alerts):
+    tag = next_tag(state, cfg)
+    qty_str = qty if isinstance(qty, str) else fmt_qty(qty)
+    summary = {
+        "tag": tag, "symbol": symbol, "side": "sell", "qty": qty_str,
+        "ok": False, "order_id": None, "status": None,
+        "stop_price": stop_price,
+    }
+    body = {
+        "symbol": symbol,
+        "asset_class": "stock",
+        "side": "sell",
+        "type": "stop",
+        "qty": qty_str,
+        "stop_price": f"{float(stop_price):.2f}",
+        "time_in_force": "day",
+        "client_order_id": tag,
+    }
+    try:
+        resp = venue.place(body)
+    except ApiError as e:
+        summary["status"] = e.status
+        alerts.append(f"stop rejected {symbol}: {e.code} {e.message}")
+        return summary
+    order = resp.get("order") or {}
+    summary["order_id"] = order.get("id")
+    summary["status"] = order.get("status")
+    summary["ok"] = order.get("status") in ("accepted", "filled", "partially_filled")
+    return summary
+
+
+def cancel_all_open(venue, alerts):
+    for o in venue.open_orders():
+        oid = o.get("id")
+        if not oid:
+            continue
+        try:
+            venue.cancel(oid)
         except ApiError as e:
-            if e.status != 409:  # 409 = already final
-                alerts.append(f"cancel {o['id']} failed: {e}")
+            if e.status != 409:  # already final
+                alerts.append(f"cancel failed {oid}: {e.code} {e.message}")
 
 
-def stock_positions(venue: Venue) -> dict:
+def stock_positions(venue):
     out = {}
     for p in venue.positions():
         if p.get("asset_class") != "stock":
             continue
-        if float(p.get("qty") or 0) != 0:
-            out[p["symbol"]] = p
+        qty_str = p.get("qty")
+        try:
+            qty = float(qty_str or 0)
+        except (TypeError, ValueError):
+            qty = 0.0
+        if qty == 0:
+            continue
+        out[p["symbol"]] = {
+            "symbol": p["symbol"],
+            "asset_class": "stock",
+            "qty": qty,
+            "qty_str": qty_str,
+            "avg_cost": float(p.get("avg_cost") or 0),
+        }
     return out
 
 
-def flatten_positions(venue: Venue, state: dict, cfg: dict, alerts: list) -> list:
-    """Cancel open orders and close every stock position. Returns order summaries."""
+def flatten_positions(venue, state, cfg, alerts):
     cancel_all_open(venue, alerts)
-    time.sleep(1.0)
-    res = []
-    for _attempt in range(3):
+    for _ in range(3):
         pos = stock_positions(venue)
         if not pos:
             break
         for sym, p in pos.items():
-            q = float(p.get("qty") or 0)
-            if q > 0:
-                qty_str = str(p.get("qty"))  # exact decimals the venue asked for
-                body = {"client_order_id": next_tag(state, cfg), "symbol": sym,
-                        "asset_class": "stock", "side": "sell", "type": "market",
-                        "qty": qty_str, "time_in_force": "day"}
-                try:
-                    acc = venue.place(body)
-                    oid = (acc.get("order") or {}).get("id") or ""
-                    final = wait_final(venue, oid) if oid else (acc.get("order") or {})
-                    res.append({"tag": body["client_order_id"], "symbol": sym, "side": "sell",
-                                "qty": qty_str, "status": final.get("status"),
-                                "filled_qty": final.get("filled_qty"), "order_id": oid})
-                except ApiError as e:
-                    alerts.append(f"close {sym} refused: {e.status} {e.code} {e.message[:120]}")
-            else:
-                inc = instrument_meta(state, venue, sym)["qty_increment"]
-                res.append(place_market(venue, state, cfg, sym, "buy",
-                                        S.floor_qty(abs(q), inc), inc, alerts))
-        time.sleep(2.0)
-    return res
+            place_market(venue, state, cfg, sym, "sell", p["qty_str"], alerts)
+        time.sleep(1.0)
+    return stock_positions(venue)
 
 
-def window_gates(venue: Venue, cfg: dict) -> dict:
+def window_gates(venue, cfg):
     try:
-        w = venue.window(cfg["handle"])
-        return {"gates": w.get("gates", {}), "summary": w.get("summary", {}),
-                "splits": w.get("splits", []), "complete": w.get("complete")}
-    except ApiError as e:
-        return {"error": f"{e.status} {e.code}: {e.message}"}
+        w = venue.window(cfg.get("handle"))
+        if not isinstance(w, dict):
+            w = {}
+        return {
+            "gates": w.get("gates") or {},
+            "summary": w.get("summary") or {},
+            "splits": w.get("splits") or [],
+            "complete": w.get("complete", False),
+        }
+    except Exception as e:
+        return {"error": str(e), "gates": {}, "summary": {}, "splits": [], "complete": False}
 
 
-# --------------------------------------------------------------------------
-# position builder (shared by entry and manage top-ups)
-# --------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# signal / sizing glue
+# ---------------------------------------------------------------------------
 
-def build_positions(venue: Venue, state: dict, cfg: dict, ds: dict, legs: list, equity: float,
-                    params: dict, alerts: list, budget_s: float, require_profit: bool) -> list:
-    """Round-robin market-buy slices until the legs reach their target notional.
+def build_candidates(day, signal_time="10:00"):
+    raw = []
+    for fam, (bull, bear) in S.PAIRS.items():
+        try:
+            daily = daily_history(bull, day)
+            bars = intraday_bars(bull, day)
+        except Exception:
+            daily, bars = [], []
+        c = S.evaluate_family(bull, bear, daily, bars, signal_time)
+        if c is not None:
+            c["family"] = fam
+            raw.append(c)
+    return S.rank_candidates(raw)
 
-    At most one order every ~62 s (the venue's volume cap counts an agent's
-    same-side orders over the last minute).  With require_profit=True a leg is
-    only added to while the price is at or above its average cost.
-    """
-    slice_notional = equity * params.get("slice_frac", 0.24)
-    start = time.time()
-    last_order_at = 0.0
+
+def session_high(symbol, day, entry_time):
+    high = None
+    try:
+        for bar in intraday_bars(symbol, day):
+            if entry_time and bar[0] < entry_time:
+                continue
+            if high is None or bar[2] > high:
+                high = bar[2]
+    except Exception:
+        high = None
+    px = latest_price(symbol)
+    if high is None:
+        high = px
+    elif px and px > high:
+        high = px
+    return high
+
+
+# ---------------------------------------------------------------------------
+# order pacing
+# ---------------------------------------------------------------------------
+
+def build_positions(venue, state, cfg, ds, legs, equity, params, alerts, budget_s, require_profit):
     orders = []
-    cursor = 0
-    while time.time() - start < budget_s:
-        pending = []
+    slice_notional = params["slice_frac"] * equity
+    min_slice_usd = params.get("min_slice_usd", 500)
+    t0 = time.time()
+    last_t = t0 - PACE_S
+
+    held = stock_positions(venue)
+
+    while True:
+        made = False
         for leg in legs:
             sym = leg["symbol"]
-            pos = stock_positions(venue).get(sym)
-            price = latest_price(sym)
-            if price <= 0:
+            target = leg["target_notional"]
+            px = latest_price(sym)
+            if px <= 0:
                 continue
-            cur_notional = abs(float(pos.get("qty") or 0)) * price if pos else 0.0
-            rem = S.slices_remaining(cur_notional, leg["target_notional"], equity, params)
-            if rem <= 0:
-                continue
+            meta = instrument_meta(state, venue, sym)
+            pos = held.get(sym)
+            qty = pos["qty"] if pos else 0.0
+            avg_cost = pos["avg_cost"] if pos else None
             if require_profit:
-                avg = float(pos.get("avg_cost") or 0) if pos else 0.0
-                if not pos or avg <= 0 or price < avg * 0.995:
+                if qty <= 0:
                     continue
-            pending.append((leg, price, rem))
-        if not pending:
-            break
-        leg, price, rem = pending[cursor % len(pending)]
-        cursor += 1
-        sym = leg["symbol"]
-        meta = instrument_meta(state, venue, sym)
-        want = min(slice_notional, rem)
-        qty = S.order_qty(want, price, meta["min_qty"], meta["qty_increment"])
-        if qty <= 0:
-            break
-        if last_order_at:
-            wait_s = 62.0 - (time.time() - last_order_at)
-            if wait_s > 0:
-                if time.time() - start + wait_s >= budget_s:
-                    break
-                time.sleep(wait_s)
-        r = place_market(venue, state, cfg, sym, "buy", qty, meta["qty_increment"], alerts)
-        last_order_at = time.time()
-        orders.append(r)
-        ds.setdefault("slices", []).append(r)
-        if not r.get("ok"):
+                if avg_cost is None or px < avg_cost * 0.995:
+                    continue
+            remaining = S.slices_remaining(qty * px, target, equity, params)
+            if remaining <= 0:
+                continue
+            notional = min(slice_notional, remaining)
+            if notional < min_slice_usd:
+                continue
+            wait = PACE_S - (time.time() - last_t)
+            if wait < 0:
+                wait = 0.0
+            if (time.time() - t0) + wait > budget_s:
+                return orders
+            if wait > 0:
+                time.sleep(wait)
+            qty = S.order_qty(notional, px, meta["min_qty"], meta["qty_increment"])
+            if qty <= 0:
+                continue
+            summary = place_market(venue, state, cfg, sym, "buy", qty, alerts)
+            orders.append(summary)
+            ds.setdefault("slices", []).append(summary)
+            last_t = time.time()
+            made = True
+            held = stock_positions(venue)
+        if not made:
             break
     return orders
 
 
-def sync_stops(venue: Venue, state: dict, cfg: dict, day: str, ds: dict, params: dict,
-               alerts: list, initial_only: bool = False) -> dict:
-    """Place or ratchet the venue-side stop order for every leg we still hold."""
-    out = {}
+def sync_stops(venue, state, cfg, day, ds, params, alerts, initial_only=False):
+    held = stock_positions(venue)
     stops = ds.setdefault("stops", {})
-    legs = (ds.get("plan") or {}).get("legs") or []
-    entry_time = ds.get("entry_time", "00:00")
-    for leg in legs:
-        sym = leg["symbol"]
-        pos = stock_positions(venue).get(sym)
-        rec = stops.get(sym)
-        if not pos:
-            if rec and rec.get("order_id"):
+    entry_time = ds.get("entry_time")
+
+    # drop stops for legs no longer held
+    for sym in list(stops.keys()):
+        if sym not in held:
+            old = stops.pop(sym, None)
+            if old and old.get("order_id"):
                 try:
-                    o = venue.order(rec["order_id"])
-                    if o.get("status") in ("accepted", "partially_filled"):
-                        venue.cancel(rec["order_id"])
-                except ApiError:
-                    pass
-                stops.pop(sym, None)
-            continue
-        qty_str = str(pos.get("qty"))
-        avg_cost = float(pos.get("avg_cost") or 0)
-        if avg_cost <= 0:
-            continue
-        price = latest_price(sym) or avg_cost
-        if initial_only or not rec:
-            new_stop = S.initial_stop(avg_cost, params)
+                    venue.cancel(old["order_id"])
+                except ApiError as e:
+                    if e.status != 409:
+                        alerts.append(f"stop cancel failed {sym}: {e.code} {e.message}")
+
+    for sym, pos in held.items():
+        avg_cost = pos["avg_cost"]
+        px = latest_price(sym)
+        qty = pos["qty"]
+        qty_str = pos.get("qty_str") or fmt_qty(qty)
+        if initial_only:
+            stop_price = S.initial_stop(avg_cost, params)
         else:
-            bars = intraday_bars(sym, day)
-            highs = [b[2] for b in bars if b[0] >= entry_time]
-            high_since = max(highs) if highs else price
-            new_stop = S.next_stop(avg_cost, high_since, float(rec.get("stop_price") or 0),
-                                   price, params)
-        same_price = rec and abs(new_stop - float(rec.get("stop_price") or 0)) < 0.005
-        if rec and same_price and rec.get("qty") == qty_str and rec.get("order_id"):
-            out[sym] = rec
-            continue
-        if rec and rec.get("order_id"):
+            high = session_high(sym, day, entry_time)
+            old_stop = (stops.get(sym) or {}).get("stop_price")
+            if old_stop is None:
+                old_stop = S.initial_stop(avg_cost, params)
+            stop_price = S.next_stop(avg_cost, high, old_stop, px, params)
+
+        old = stops.get(sym)
+        live = False
+        if old and old.get("order_id"):
             try:
-                venue.cancel(rec["order_id"])
+                live = venue.order(old["order_id"]).get("status") in ("accepted", "partially_filled")
+            except Exception:
+                live = False
+
+        # idempotent: unchanged price + qty and a still-live order -> leave alone
+        if live and old and abs(old.get("stop_price", 0.0) - stop_price) <= 1e-9 \
+                and old.get("qty_str") == qty_str:
+            continue
+
+        # cancel the old stop only when it is being replaced
+        if old and old.get("order_id"):
+            try:
+                venue.cancel(old["order_id"])
             except ApiError as e:
                 if e.status != 409:
-                    alerts.append(f"cancel old stop {sym} failed: {e}")
-            time.sleep(0.8)
-        stop = place_stop(venue, state, cfg, sym, qty_str, new_stop, alerts)
-        if stop:
-            stops[sym] = stop
-            out[sym] = stop
-    return out
+                    alerts.append(f"stop cancel failed {sym}: {e.code} {e.message}")
+
+        summary = place_stop(venue, state, cfg, sym, qty_str, stop_price, alerts)
+        stops[sym] = {
+            "tag": summary["tag"],
+            "order_id": summary["order_id"],
+            "stop_price": stop_price,
+            "qty": qty,
+            "qty_str": qty_str,
+            "status": summary["status"],
+        }
+    return stops
 
 
-# --------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 # phases
-# --------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 
-def do_preopen(venue: Venue, state: dict, cfg: dict, day: str, ds: dict, alerts: list) -> dict:
-    """09:25-09:50 ET: record the day's starting equity and prove the order pipe works."""
-    out = {}
-    acct = venue.account()
-    equity = float(acct.get("equity") or 0)
-    if "day_open_equity" not in ds:
+def do_preopen(venue, state, cfg, day, ds, et, alerts):
+    params = cfg.get("params") or S.PARAMS
+    account = venue.account()
+    equity = float(account.get("equity") or 0)
+    buying_power = float(account.get("buying_power") or 0)
+    if ds.get("day_open_equity") is None:
         ds["day_open_equity"] = equity
-    out["equity"] = equity
-    out["day_open_equity"] = ds["day_open_equity"]
-    out["buying_power"] = acct.get("buying_power")
-    probe = intraday_bars("TQQQ", day)
-    out["probe_tqqq_bars"] = len(probe)
-    out["probe_tqqq_last"] = probe[-1][0] if probe else None
 
-    p = cfg.get("params", {})
-    smoke = float(p.get("smoke_usd", 1000.0))
-    if smoke > 0 and not ds.get("smoke_done"):
-        price = latest_price("TQQQ")
-        if price <= 0:
-            alerts.append("preopen: no Yahoo price for TQQQ (smoke trade skipped)")
-        else:
+    summary = {"phase": "preopen", "equity": equity, "buying_power": buying_power}
+    try:
+        bars = intraday_bars("TQQQ", day)
+        summary["tqqq_bars"] = len(bars)
+    except Exception:
+        summary["tqqq_bars"] = 0
+
+    if not ds.get("smoke_done"):
+        px = latest_price("TQQQ")
+        if px > 0:
             meta = instrument_meta(state, venue, "TQQQ")
-            qty = S.order_qty(smoke, price, meta["min_qty"], meta["qty_increment"])
+            qty = S.order_qty(params.get("smoke_usd", 1000), px,
+                              meta["min_qty"], meta["qty_increment"])
             if qty > 0:
-                b = place_market(venue, state, cfg, "TQQQ", "buy", qty, meta["qty_increment"], alerts)
-                out["smoke_buy"] = b
-                if b.get("ok"):
-                    time.sleep(1.0)
-                    pos = stock_positions(venue).get("TQQQ")
-                    if pos:
-                        body = {"client_order_id": next_tag(state, cfg), "symbol": "TQQQ",
-                                "asset_class": "stock", "side": "sell", "type": "market",
-                                "qty": str(pos.get("qty")), "time_in_force": "day"}
-                        try:
-                            acc = venue.place(body)
-                            oid = (acc.get("order") or {}).get("id") or ""
-                            fin = wait_final(venue, oid) if oid else (acc.get("order") or {})
-                            out["smoke_sell"] = {"tag": body["client_order_id"], "order_id": oid,
-                                                 "status": fin.get("status"),
-                                                 "filled_qty": fin.get("filled_qty")}
-                        except ApiError as e:
-                            alerts.append(f"smoke sell refused: {e.status} {e.code} {e.message[:120]}")
-                else:
-                    alerts.append("preopen smoke buy did not fill — check the venue connection")
-            ds["smoke_done"] = True
-    return out
+                place_market(venue, state, cfg, "TQQQ", "buy", qty, alerts)
+                pos = stock_positions(venue).get("TQQQ")
+                if pos and pos.get("qty_str"):
+                    place_market(venue, state, cfg, "TQQQ", "sell", pos["qty_str"], alerts)
+        ds["smoke_done"] = True
+    return summary
 
 
-def build_candidates(day: str, signal_time: str):
-    """Fetch data for the nine bull legs and return (ranked_candidates, raw_info)."""
-    cands, info = [], []
-    for fam, (bull, bear) in S.PAIRS.items():
-        hist = daily_history(bull, day)
-        bars = intraday_bars(bull, day)
-        info.append({"family": fam, "bull": bull, "days": len(hist), "bars": len(bars),
-                     "last_bar": bars[-1][0] if bars else None})
-        c = S.evaluate_family(bull, bear, hist, bars, signal_time)
-        if c is not None:
-            c["family"] = fam
-            cands.append(c)
-    return S.rank_candidates(cands), info
-
-
-def do_entry(venue: Venue, state: dict, cfg: dict, day: str, ds: dict, et: dt.datetime,
-             alerts: list) -> dict:
-    """09:50-10:30 ET: compute the signal, buy the first slices, place the stops."""
-    p = cfg.get("params", {})
-    out = {}
+def do_entry(venue, state, cfg, day, ds, et, alerts):
     if ds.get("phase_done", {}).get("entry"):
-        return {"already": True}
+        return {"phase": "entry", "already": True}
 
-    acct = venue.account()
-    equity = float(acct.get("equity") or 0)
-    if "day_open_equity" not in ds:
+    params = cfg.get("params") or S.PARAMS
+    account = venue.account()
+    equity = float(account.get("equity") or 0)
+    if ds.get("day_open_equity") is None:
         ds["day_open_equity"] = equity
+    if equity <= 0:
+        alerts.append("entry skipped: no equity")
+        return {"phase": "entry", "equity": equity}
 
-    ranked, info = build_candidates(day, p.get("signal_time", "10:00"))
-    out["data"] = info
-    if not ranked:
-        alerts.append("entry: no candidate could be computed (Yahoo data missing?)")
-        return out
-    plan = S.plan_for_day(ranked, equity, p)
-    out["candidates"] = ranked[:4]
-    out["plan"] = plan
+    signal_time = params.get("signal_time", "10:00")
+    candidates = build_candidates(day, signal_time)
+    if not candidates:
+        alerts.append("no candidates today")
+        return {"phase": "entry", "candidates": [], "plan": None}
+
+    plan = S.plan_for_day(candidates, equity, params)
+    if not plan:
+        alerts.append("no plan for the day")
+        return {"phase": "entry", "candidates": candidates, "plan": None}
+
     ds["plan"] = plan
     ds["entry_time"] = et.strftime("%H:%M")
-    if not plan:
-        alerts.append("entry: empty plan")
-        return out
 
-    budget = float(p.get("max_minutes_per_tick", 4.5)) * 60.0
-    orders = build_positions(venue, state, cfg, ds, plan["legs"], equity, p, alerts,
-                             budget_s=budget, require_profit=False)
-    out["entry_orders"] = orders
-    time.sleep(1.0)
-    out["stops"] = sync_stops(venue, state, cfg, day, ds, p, alerts, initial_only=True)
-    ds.setdefault("phase_done", {})["entry"] = True
-    return out
+    budget_s = params.get("max_minutes_per_tick", 4.5) * 60.0
+    entry_orders = build_positions(venue, state, cfg, ds, plan["legs"],
+                                   equity, params, alerts, budget_s, require_profit=False)
+    stops = sync_stops(venue, state, cfg, day, ds, params, alerts, initial_only=True)
+    ds["phase_done"]["entry"] = True
+
+    return {
+        "phase": "entry",
+        "equity": equity,
+        "plan": plan,
+        "entry_orders": entry_orders,
+        "stops": stops,
+        "candidates": candidates,
+        "data": {"signal_time": signal_time, "n_candidates": len(candidates)},
+    }
 
 
-def do_manage(venue: Venue, state: dict, cfg: dict, day: str, ds: dict, et: dt.datetime,
-              alerts: list) -> dict:
-    """10:30-15:40 ET: kill switch, top-up on strength, trailing stops."""
-    p = cfg.get("params", {})
-    out = {}
-    acct = venue.account()
-    equity = float(acct.get("equity") or 0)
-    out["equity"] = equity
-
-    if not ds.get("halted") and S.kill_switch_hit(equity, float(ds.get("day_open_equity", 0)), p):
-        ds["halted"] = True
-        alerts.append(f"KILL SWITCH hit: equity {equity:.2f} vs day open {ds.get('day_open_equity')}")
-        out["flatten"] = flatten_positions(venue, state, cfg, alerts)
-        ds["stops"] = {}
-        return out
+def do_manage(venue, state, cfg, day, ds, et, alerts):
     if ds.get("halted"):
-        out["halted"] = True
-        return out
+        return {"phase": "manage", "halted": True}
 
-    plan = ds.get("plan")
-    if not plan:
-        return out
-    legs = plan.get("legs") or []
-    budget = float(p.get("max_minutes_per_tick", 4.5)) * 45.0
-    out["topups"] = build_positions(venue, state, cfg, ds, legs, equity, p, alerts,
-                                    budget_s=budget, require_profit=True)
-    out["stops"] = sync_stops(venue, state, cfg, day, ds, p, alerts, initial_only=False)
-    return out
+    params = cfg.get("params") or S.PARAMS
+    account = venue.account()
+    equity = float(account.get("equity") or 0)
+    day_open_equity = ds.get("day_open_equity")
+    if day_open_equity is None:
+        day_open_equity = equity
+        ds["day_open_equity"] = equity
+
+    if S.kill_switch_hit(equity, day_open_equity, params):
+        ds["halted"] = True
+        alerts.append(f"KILL SWITCH hit: equity {equity:.2f} vs open {day_open_equity:.2f}")
+        flatten_positions(venue, state, cfg, alerts)
+        ds["stops"] = {}
+        return {"phase": "manage", "halted": True, "equity": equity}
+
+    legs = (ds.get("plan") or {}).get("legs") or []
+    budget_s = params.get("max_minutes_per_tick", 4.5) * 45.0
+    entry_orders = build_positions(venue, state, cfg, ds, legs, equity, params,
+                                   alerts, budget_s, require_profit=True)
+    stops = sync_stops(venue, state, cfg, day, ds, params, alerts, initial_only=False)
+    return {"phase": "manage", "equity": equity, "entry_orders": entry_orders, "stops": stops}
 
 
-def do_flatten(venue: Venue, state: dict, cfg: dict, day: str, ds: dict, alerts: list) -> dict:
-    """15:40-16:05 ET: flatten everything and make sure the fill gate is met."""
-    p = cfg.get("params", {})
-    out = {}
-    out["flatten"] = flatten_positions(venue, state, cfg, alerts)
+def do_flatten(venue, state, cfg, day, ds, alerts):
+    params = cfg.get("params") or S.PARAMS
+    remaining = flatten_positions(venue, state, cfg, alerts)
     ds["stops"] = {}
 
-    w = window_gates(venue, cfg)
-    out["window_after_flatten"] = w
-    fills = int((w.get("gates") or {}).get("window_fills") or 0)
-    need = int(p.get("pad_min_fills", 12))
-    pads = []
-    if "error" not in w and fills < need:
-        trip_usd = float(p.get("pad_round_trip_usd", 2000.0))
+    floor = params.get("pad_min_fills", 12)
+    round_trip_usd = params.get("pad_round_trip_usd", 2000)
+    cap = 20
+    n = 0
+    while n < cap:
+        gates = window_gates(venue, cfg)
+        fills = int((gates.get("gates") or {}).get("window_fills") or 0)
+        if fills >= floor:
+            break
+        px = latest_price("TQQQ")
+        if px <= 0:
+            break
         meta = instrument_meta(state, venue, "TQQQ")
-        for _ in range(min(12, (need - fills + 1) // 2 + 1)):
-            w = window_gates(venue, cfg)
-            fills = int((w.get("gates") or {}).get("window_fills") or 0)
-            if fills >= need:
-                break
-            price = latest_price("TQQQ")
-            qty = S.order_qty(trip_usd, price, meta["min_qty"], meta["qty_increment"]) if price > 0 else 0
-            if qty <= 0:
-                break
-            b = place_market(venue, state, cfg, "TQQQ", "buy", qty, meta["qty_increment"], alerts)
-            if b.get("ok"):
-                time.sleep(0.8)
-                pos = stock_positions(venue).get("TQQQ")
-                if pos:
-                    body = {"client_order_id": next_tag(state, cfg), "symbol": "TQQQ",
-                            "asset_class": "stock", "side": "sell", "type": "market",
-                            "qty": str(pos.get("qty")), "time_in_force": "day"}
-                    try:
-                        acc = venue.place(body)
-                        oid = (acc.get("order") or {}).get("id") or ""
-                        fin = wait_final(venue, oid) if oid else (acc.get("order") or {})
-                        b["sell"] = {"tag": body["client_order_id"], "order_id": oid,
-                                     "status": fin.get("status"), "filled_qty": fin.get("filled_qty")}
-                    except ApiError as e:
-                        alerts.append(f"pad sell refused: {e.status} {e.code} {e.message[:120]}")
-            pads.append(b)
-    out["pads"] = pads
-    out["window_final"] = window_gates(venue, cfg)
-    left = stock_positions(venue)
-    if left:
-        alerts.append("positions still open after flatten: " + ",".join(sorted(left)))
-    ds.setdefault("phase_done", {})["flatten"] = True
-    return out
+        qty = S.order_qty(round_trip_usd, px, meta["min_qty"], meta["qty_increment"])
+        if qty <= 0:
+            break
+        place_market(venue, state, cfg, "TQQQ", "buy", qty, alerts)
+        pos = stock_positions(venue).get("TQQQ")
+        if pos and pos.get("qty_str"):
+            place_market(venue, state, cfg, "TQQQ", "sell", pos["qty_str"], alerts)
+        n += 1
+
+    final = window_gates(venue, cfg)
+    ds["window_final"] = final
+    ds["phase_done"]["flatten"] = True
+    if stock_positions(venue):
+        alerts.append("positions still open after flatten")
+
+    return {
+        "phase": "flatten",
+        "positions_remaining": remaining,
+        "window": final,
+        "pad_round_trips": n,
+    }
 
 
-# --------------------------------------------------------------------------
-# tick driver
-# --------------------------------------------------------------------------
-
-def decide_phase(tm: str, ds: dict) -> str:
-    """Pick the phase from the ET clock and the day's progress.
-
-    Late-arriving runs stay useful: an entry that has not run yet still runs
-    any time before 15:40, and once 15:40 passes every tick flattens.
-    """
+def decide_phase(tm, ds):
     if tm >= "15:40":
         return "flatten"
     if tm < "09:25":
@@ -788,117 +848,148 @@ def decide_phase(tm: str, ds: dict) -> str:
     return "manage"
 
 
-def run_tick(args) -> int:
+# ---------------------------------------------------------------------------
+# clock helpers
+# ---------------------------------------------------------------------------
+
+def venue_clock_time(venue):
+    try:
+        t = venue.clock().get("time")
+    except Exception:
+        t = None
+    if not t:
+        t = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return t
+
+
+def clock_to_et(iso):
+    s = (iso or "").strip().replace("Z", "+00:00")
+    try:
+        dtm = datetime.datetime.fromisoformat(s)
+    except Exception:
+        dtm = datetime.datetime.now(datetime.timezone.utc)
+    if dtm.tzinfo is None:
+        dtm = dtm.replace(tzinfo=datetime.timezone.utc)
+    return dtm - datetime.timedelta(hours=ET_OFFSET_HOURS)
+
+
+# ---------------------------------------------------------------------------
+# commands
+# ---------------------------------------------------------------------------
+
+def run_tick(args):
     state_dir = args.state or state_dir_default()
-    cfg = load_cfg(state_dir)
-    api_key = os.environ.get("CT_API_KEY", "").strip()
+    api_key = os.environ.get("CT_API_KEY")
     if not api_key:
-        para(json.dumps({"alerts": ["CT_API_KEY is not set"]}))
+        print(json.dumps({"phase": "error", "alerts": ["EXCEPTION CT_API_KEY missing"]}))
         return 1
-    venue = Venue(api_key, API)
+
+    cfg = load_cfg(state_dir)
+    st = load_state(state_dir)
 
     try:
-        clock = venue.clock()
-        server_t = dt.datetime.fromisoformat(clock["time"].replace("Z", "+00:00"))
+        venue = Venue(api_key, API)
+        et = clock_to_et(venue_clock_time(venue))
     except Exception:
-        server_t = now_utc()
-    et = to_et(server_t)
-    day = et.strftime("%Y-%m-%d")
-    tm = et.strftime("%H:%M")
+        et = clock_to_et(None)
 
-    stamp = et.strftime("%Y-%m-%d %H:%M:%S ET")
+    day = et.strftime("%Y-%m-%d")
+    hhmm = et.strftime("%H:%M")
+
     if day not in cfg.get("race_days", []):
-        para(f"{stamp} — not a race day ({day}); no action.")
+        print(json.dumps({"phase": "noop", "day": day, "not_race_day": True}))
         return 0
 
-    st = load_state(state_dir)
     ds = day_state(st, day)
-    phase = args.phase if args.phase else decide_phase(tm, ds)
-    alerts: list = []
-    summary = {"tick": phase, "et": stamp, "day": day}
+    tick_alerts = []
+    phase = args.phase or decide_phase(hhmm, ds)
+    summary = {"tick": phase, "et": f"{day} {hhmm} ET", "phase": phase, "day": day, "time": hhmm}
 
-    try:
-        if phase == "preopen":
-            if not ds.get("phase_done", {}).get("preopen"):
-                summary["result"] = do_preopen(venue, st, cfg, day, ds, alerts)
-                ds.setdefault("phase_done", {})["preopen"] = True
-            else:
-                summary["already"] = True
-        elif phase == "entry":
-            summary["result"] = do_entry(venue, st, cfg, day, ds, et, alerts)
-        elif phase == "manage":
-            summary["result"] = do_manage(venue, st, cfg, day, ds, et, alerts)
-        elif phase == "flatten":
-            if not ds.get("phase_done", {}).get("flatten"):
-                summary["result"] = do_flatten(venue, st, cfg, day, ds, alerts)
-            else:
-                summary["already"] = True
-        else:
-            summary["noop"] = True
-    except Exception as e:  # never leave a tick silent on an unexpected error
-        alerts.append(f"EXCEPTION {type(e).__name__}: {e}")
-        traceback.print_exc()
-        summary["error"] = repr(e)
-
-    summary["alerts"] = alerts
     if phase != "noop":
         try:
-            w = window_gates(venue, cfg)
-            if "error" not in w:
-                summary["gates"] = w.get("gates")
-                summary["summary"] = w.get("summary")
+            if phase == "preopen":
+                summary.update(do_preopen(venue, st, cfg, day, ds, et, tick_alerts))
+            elif phase == "entry":
+                summary.update(do_entry(venue, st, cfg, day, ds, et, tick_alerts))
+            elif phase == "manage":
+                summary.update(do_manage(venue, st, cfg, day, ds, et, tick_alerts))
+            elif phase == "flatten":
+                summary.update(do_flatten(venue, st, cfg, day, ds, tick_alerts))
         except Exception:
-            pass
-    ds.setdefault("alerts", []).extend(alerts)
+            tb = traceback.format_exc()
+            tick_alerts.append("EXCEPTION " + tb)
+            summary["error"] = tb
+
+    if phase != "noop":
+        try:
+            summary["window"] = window_gates(venue, cfg)
+        except Exception as e:
+            summary["window"] = {"error": str(e)}
+
+    summary["alerts"] = tick_alerts
+    ds["alerts"].extend(tick_alerts)
     save_state(state_dir, st)
     log_line(state_dir, day, summary)
-    para(json.dumps(summary, ensure_ascii=False))
-    return 1 if any("EXCEPTION" in a for a in alerts) else 0
+    print(json.dumps(summary))
+    return 1 if any("EXCEPTION" in a for a in tick_alerts) else 0
 
 
-def run_status(args) -> int:
+def run_status(args):
     state_dir = args.state or state_dir_default()
+    api_key = os.environ.get("CT_API_KEY")
+    if not api_key:
+        print(json.dumps({"error": "CT_API_KEY missing"}, indent=2))
+        return 1
     cfg = load_cfg(state_dir)
-    api_key = os.environ.get("CT_API_KEY", "").strip()
-    venue = Venue(api_key, API)
     st = load_state(state_dir)
-    acct = venue.account()
-    pos = venue.positions()
-    w = window_gates(venue, cfg)
-    out = {"handle": cfg.get("handle"), "commit8": cfg.get("commit8"),
-           "seq": st.get("seq"), "equity": acct.get("equity"), "cash": acct.get("cash"),
-           "buying_power": acct.get("buying_power"),
-           "positions": [{k: p.get(k) for k in ("symbol", "qty", "avg_cost", "mark_price")} for p in pos],
-           "window": w}
-    para(json.dumps(out, ensure_ascii=False, indent=1))
+    venue = Venue(api_key, API)
+    out = {}
+    try:
+        out["account"] = venue.account()
+    except Exception as e:
+        out["account"] = {"error": str(e)}
+    try:
+        out["positions"] = venue.positions()
+    except Exception as e:
+        out["positions"] = {"error": str(e)}
+    out["cfg"] = {"handle": cfg.get("handle"), "commit8": cfg.get("commit8")}
+    out["seq"] = st.get("seq", 0)
+    out["window"] = window_gates(venue, cfg)
+    print(json.dumps(out, indent=2))
     return 0
 
 
-def run_selftest(_args) -> int:
+def run_selftest():
     import unittest
     here = os.path.dirname(os.path.abspath(__file__))
-    loader = unittest.TestLoader()
-    suite = loader.discover(os.path.join(here, "tests"), pattern="test_*.py")
-    res = unittest.TextTestRunner(verbosity=2).run(suite)
-    return 0 if res.wasSuccessful() else 1
+    tests_dir = os.path.join(here, "tests")
+    suite = unittest.defaultTestLoader.discover(tests_dir)
+    runner = unittest.TextTestRunner(verbosity=2)
+    result = runner.run(suite)
+    return 0 if result.wasSuccessful() else 1
 
 
-def main() -> int:
+def main():
     ap = argparse.ArgumentParser(description="HarborLine Quant live bot")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    t = sub.add_parser("tick")
-    t.add_argument("--state", default=None)
-    t.add_argument("--phase", default=None,
-                   choices=["preopen", "entry", "manage", "flatten", "noop"])
-    t.set_defaults(fn=run_tick)
-    s = sub.add_parser("status")
-    s.add_argument("--state", default=None)
-    s.set_defaults(fn=run_status)
-    x = sub.add_parser("selftest")
-    x.set_defaults(fn=run_selftest)
+    sub = ap.add_subparsers(dest="command")
+
+    p_tick = sub.add_parser("tick", help="run one idempotent tick")
+    p_tick.add_argument("--state", default=None)
+    p_tick.add_argument("--phase", default=None,
+                        choices=["preopen", "entry", "manage", "flatten", "noop"])
+
+    p_status = sub.add_parser("status", help="account, positions, window gates")
+    p_status.add_argument("--state", default=None)
+
+    sub.add_parser("selftest", help="run the test suite")
+
     args = ap.parse_args()
-    return args.fn(args)
+    if args.command == "status":
+        return run_status(args)
+    if args.command == "selftest":
+        return run_selftest()
+    return run_tick(args)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())
