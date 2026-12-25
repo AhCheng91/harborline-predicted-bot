@@ -41,6 +41,7 @@ class FakeVenue:
         self.orders = {}
         self.fills = []
         self._id = 0
+        self.clock_time = "2026-12-28T15:05:00Z"
 
     # ----- pricing -------------------------------------------------------
     def price(self, sym):
@@ -126,6 +127,9 @@ class FakeVenue:
     def window(self, handle):
         return {"gates": {"window_fills": len(self.fills)}, "summary": {}, "splits": [],
                 "complete": False}
+
+    def clock(self):
+        return {"time": self.clock_time, "classes": []}
 
     # helpers used by the patched bot functions
     def positions_dict(self):
@@ -315,6 +319,31 @@ class BotFlowTest(unittest.TestCase):
         out2 = bot.do_manage(self.venue, self.st, self.cfg, self.day, ds,
                              dt.datetime(2026, 12, 28, 13, 0), alerts)
         self.assertTrue(out2.get("halted"))
+
+    def test_run_tick_drives_entry_then_flatten(self):
+        import argparse
+        self._install_data("TQQQ")
+        self.venue.clock_time = "2026-12-28T15:05:00Z"     # 10:05 ET -> entry
+        with open(os.path.join(self.tmp, "config.json"), "w") as f:
+            json.dump({"handle": "harborline-quant-7bkb", "commit8": COMMIT8,
+                       "race_days": ["2026-12-28", "2026-12-29", "2026-12-30"]}, f)
+        orig_venue = bot.Venue
+        bot.Venue = lambda api_key, base: self.venue
+        self.addCleanup(setattr, bot, "Venue", orig_venue)
+        os.environ["CT_API_KEY"] = "test-key"
+        args = argparse.Namespace(state=self.tmp, phase=None)
+        rc = bot.run_tick(args)
+        self.assertEqual(rc, 0)
+        st = bot.load_state(self.tmp)
+        ds = st["days"]["2026-12-28"]
+        self.assertTrue(ds["phase_done"].get("entry"))
+        # simulate 15:50 ET flatten tick
+        self.venue.clock_time = "2026-12-28T20:50:00Z"
+        rc2 = bot.run_tick(args)
+        self.assertEqual(rc2, 0)
+        st2 = bot.load_state(self.tmp)
+        self.assertTrue(st2["days"]["2026-12-28"]["phase_done"].get("flatten"))
+        self.assertEqual(self.venue.pos, {})
 
     def test_tags_are_monotonic_and_unique(self):
         self._install_data("TQQQ")
