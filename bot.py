@@ -363,7 +363,9 @@ def place_market(venue: Venue, state: dict, cfg: dict, symbol: str, side: str, q
         out["details"] = e.details
         if e.code == "order_refused" and e.details.get("reason") == "volume_cap":
             out["volume_cap"] = True
-        alerts.append(f"{side} {symbol} refused: {e.status} {e.code} {e.details.get('reason', '')}")
+            # a volume-cap trim is routine (the venue fills what fits); not an alert
+        else:
+            alerts.append(f"{side} {symbol} refused: {e.status} {e.code} {e.details.get('reason', '')}")
         return out
     order = acc.get("order") or {}
     oid = order.get("id") or (acc.get("receipt") or {}).get("order_id") or ""
@@ -595,6 +597,9 @@ def do_preopen(venue: Venue, state: dict, cfg: dict, day: str, ds: dict, alerts:
     out["equity"] = equity
     out["day_open_equity"] = ds["day_open_equity"]
     out["buying_power"] = acct.get("buying_power")
+    probe = intraday_bars("TQQQ", day)
+    out["probe_tqqq_bars"] = len(probe)
+    out["probe_tqqq_last"] = probe[-1][0] if probe else None
 
     p = cfg.get("params", {})
     smoke = float(p.get("smoke_usd", 1000.0))
