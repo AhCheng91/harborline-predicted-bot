@@ -33,7 +33,7 @@ Read [`docs/STRATEGY.md`](docs/STRATEGY.md) for the full rule set and
 | path | what it is |
 | --- | --- |
 | `PREDICTED.json` | the signed bind-by-receipt file (BTC-USD $1 resting limit buy carrying the deterministic `mf1:` nonce) |
-| `main.py` / `main.ts` | sandbox entrypoint: copies `/bot/PREDICTED.json` to `/output/PREDICTED.json` (runs twice, byte-identical) |
+| `main.py` | sandbox entrypoint: copies `/bot/PREDICTED.json` to `/output/PREDICTED.json` (runs twice, byte-identical) |
 | `strategy.py` | pure signal, grading, sizing and stop maths (standard library only) |
 | `bot.py` | the live bot that runs on our own infrastructure against `https://api.predicted.gg` |
 | `tests/` | unit tests for the rule maths and an in-memory end-to-end tick flow |
@@ -42,11 +42,10 @@ Read [`docs/STRATEGY.md`](docs/STRATEGY.md) for the full rule set and
 
 ## Run it
 
-The sandbox program needs nothing (Python 3.13 stdlib or Node 22 stdlib):
+The sandbox program needs nothing (Python 3.13 stdlib):
 
 ```sh
 python3 main.py        # writes /output/PREDICTED.json from /bot/PREDICTED.json
-# or: node main.ts
 ```
 
 The live bot runs one idempotent tick per invocation, against the venue clock:
