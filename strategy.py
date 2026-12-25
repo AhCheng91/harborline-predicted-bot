@@ -50,8 +50,8 @@ ALL_SYMBOLS = [s for pair in PAIRS.values() for s in pair]
 PARAMS = {
     "signal_time": "10:00",       # ET; last 5-minute bar used for r30
     "slice_frac": 0.24,           # per opening order: 24% of equity (< 25% venue size_cap)
-    "grade_a_slices": 8,          # |z| == 3 -> 1.92x equity notional
-    "grade_b_slices": 4,          # |z| == 1 -> 0.96x equity notional
+    "sleeve_slices": 4,           # one sleeve = 4 slices = 0.96x equity notional
+    "max_sleeves": 2,             # at most two Grade-A sleeves -> 1.92x gross ceiling
     "stop_pct": 0.05,             # initial hard stop: entry * (1 - 5%)
     "lock_trigger": 0.02,         # arm the trailing stop after +2% high
     "trail_pct": 0.03,            # trailing distance from the session high
@@ -159,10 +159,10 @@ def plan_for_day(ranked, equity, params=None):
     if not ranked or equity <= 0:
         return None
     slice_notional = equity * p["slice_frac"]
-    sleeve = slice_notional * p["grade_b_slices"]  # 0.96 x equity
+    sleeve = slice_notional * p["sleeve_slices"]  # 0.96 x equity
     grade_a = [c for c in ranked if c["grade"] == "A"]
     if grade_a:
-        chosen = grade_a[:2]
+        chosen = grade_a[:p["max_sleeves"]]
         grade = "A"
     else:
         chosen = ranked[:1]
@@ -171,7 +171,7 @@ def plan_for_day(ranked, equity, params=None):
     for c in chosen:
         leg = dict(c)
         leg["target_notional"] = min(sleeve, equity * 1.92)
-        leg["n_slices"] = p["grade_b_slices"]
+        leg["n_slices"] = p["sleeve_slices"]
         legs.append(leg)
     return {"grade": grade, "legs": legs,
             "target_notional": sum(l["target_notional"] for l in legs),

@@ -107,7 +107,7 @@ every tick after 15:40 flattens).
 | --- | --- | --- |
 | `signal_time` | `"10:00"` | ET label of the last 5-minute bar used for `r30` |
 | `slice_frac` | `0.24` | per opening order, fraction of equity |
-| `grade_a_slices` / `grade_b_slices` | `8` / `4` | slices per contract cap (8 → 1.92× ceiling, 4 → 0.96× sleeve) |
+| `sleeve_slices` / `max_sleeves` | `4` / `2` | one sleeve = 4 × 24% = 0.96× equity; at most 2 Grade-A sleeves → 1.92× gross ceiling |
 | `stop_pct` | `0.05` | initial hard stop below average cost |
 | `lock_trigger` | `0.02` | profit at which the trailing stop arms |
 | `trail_pct` | `0.03` | trailing distance from the session high |
