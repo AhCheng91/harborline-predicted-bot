@@ -22,21 +22,26 @@ The strategy therefore is an **aggressive, risk-capped intraday momentum
 trade**: one decision per session, high-beta leveraged-ETF families, up to
 ~1.9× equity gross, with a venue-side hard stop on everything.
 
-## Signal (evaluated at 10:00 ET)
+## Signal (evaluated at the 10:00 ET close)
 
-For each of nine families the **bull leg** supplies three votes:
+For each of nine families the **bull leg** supplies three votes, read from the
+first 30 completed minutes. The configured `signal_time` is `"09:55"` — the ET
+start label of the last 5-minute bar (which ends at 10:00 ET).
 
 | vote | definition |
 | --- | --- |
 | `prev_oc` | prior session open → close return |
 | `gap` | today's open / prior close − 1 |
-| `r30` | price at 10:00 / today's open − 1 |
+| `r30` | close of the 09:55-labelled bar / today's open − 1 |
 
 `z = sign(prev_oc) + sign(gap) + sign(r30) ∈ {−3, −1, +1, +3}`.
 
 - `z > 0` buys the bull leg; `z < 0` buys the inverse leg.
 - `|z| == 3` → **Grade A**; `|z| == 1` → **Grade B**.
 - Candidates are ranked by `|r30|` (ties: `|gap|`, then family).
+- `opening_range = (highest high − lowest low) / today's open`, computed over
+  the same completed bars (from 09:30 through the 09:55 bar), even on a
+  delayed entry.
 
 Families (all verified tradable as `asset_class: "stock"` on predicted.gg):
 
@@ -58,7 +63,11 @@ Families (all verified tradable as `asset_class: "stock"` on predicted.gg):
   **0.96× equity sleeve** (4 slices of 24% equity). One candidate alone takes
   one sleeve (0.96×); two candidates give 1.92× gross — the venue's 2× buying
   power is the hard ceiling and is never exceeded.
-- **Grade B** (no Grade A): the top-ranked family gets one 0.96× sleeve.
+- **Grade B** (no Grade A): the top-ranked family gets one 0.96× sleeve
+  normally, but when that family's opening range is at least 4% of the open
+  (`grade_b_range`) the sleeve is cut to 2 slices (0.48×, `grade_b_slices`).
+- The planner refuses unsafe overrides — a slice above 25% of equity, or a
+  planned gross above 2× — and returns no plan.
 - Every opening order is **≤ 24% of equity** (venue `size_cap` is 25% per
   order) and the bot paces orders ≥ 62 s apart per symbol so the venue's
   "10% of last minute volume / size at the touch" `volume_cap` window resets.
@@ -68,7 +77,7 @@ Families (all verified tradable as `asset_class: "stock"` on predicted.gg):
 | control | rule |
 | --- | --- |
 | hard stop | a venue-side **stop sell** is placed for the whole position at `floor_cent(avg_cost × 0.95)` as soon as a slice fills (a reducing order is exempt from caps) |
-| trailing stop | once the session high is ≥ +2% over `avg_cost`, the stop ratchets to `floor_cent(high × 0.97)`, never down, never above `0.99 × last price` |
+| trailing stop | once the session high is ≥ +2% over `avg_cost`, the stop ratchets to `floor_cent(high × 0.97)`, never down; the `0.99 × last price` cap only limits new raises (it never lowers an existing stop) |
 | kill switch | if equity ≤ day-open equity × 0.95 at any manage tick → cancel everything, flatten, no more entries that day |
 | no averaging down | top-ups only while price ≥ `avg_cost × 0.995` |
 | close-out | 15:40–16:00 ET: cancel all open orders, close all positions with the exact `qty` from `GET /v1/positions`, flat overnight |
@@ -105,9 +114,11 @@ every tick after 15:40 flattens).
 
 | parameter | default | meaning |
 | --- | --- | --- |
-| `signal_time` | `"10:00"` | ET label of the last 5-minute bar used for `r30` |
+| `signal_time` | `"09:55"` | ET start label of the last completed 5-minute bar (the bar that ends at 10:00 ET) |
 | `slice_frac` | `0.24` | per opening order, fraction of equity |
 | `sleeve_slices` / `max_sleeves` | `4` / `2` | one sleeve = 4 × 24% = 0.96× equity; at most 2 Grade-A sleeves → 1.92× gross ceiling |
+| `grade_b_range` | `0.04` | Grade B opening-range threshold that triggers the smaller sleeve |
+| `grade_b_slices` | `2` | slice count for that reduced Grade B sleeve |
 | `stop_pct` | `0.05` | initial hard stop below average cost |
 | `lock_trigger` | `0.02` | profit at which the trailing stop arms |
 | `trail_pct` | `0.03` | trailing distance from the session high |
@@ -138,8 +149,10 @@ every tick after 15:40 flattens).
 ## Validation
 
 - `python3 bot.py selftest` (or `python3 -m unittest discover -s tests`):
-  22 tests — signal/grade maths, sizing, stop/trail math, kill switch, and
-  an in-memory end-to-end tick flow (entry → manage → flatten → fill-floor).
+  the unit tests plus the risk-guard regression tests — signal/grade maths,
+  sizing and the Grade B range cap, stop/trail math, kill switch, and an
+  in-memory end-to-end tick flow (entry → manage → flatten → fill-floor),
+  including `tests/test_risk_guards.py`.
 - `python3 research/replay_60d.py --bars <yahoo-5m-60d.json>`: 55-session
   5-minute-bar replay of the exact `strategy.py` rule; see
   `research/REPLAY.md`.

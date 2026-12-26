@@ -7,8 +7,9 @@ return r30 -- and z = sign(prev_oc) + sign(gap) + sign(r30). When all three agre
 (|z| == 3) the family is Grade A and the bull leg is bought for z > 0 or the
 inverse leg for z < 0; a 2-to-1 majority is Grade B. Candidates are ranked by
 |r30| (then |gap|, then family) and sized into 24%-of-equity slices inside a
-venue-side 2x buying-power ceiling, with a hard stop, a trailing stop and a
-daily kill switch enforced downstream.
+venue-side 2x buying-power ceiling (a wide opening range cuts the size of a
+Grade B fallback), with a hard stop, a trailing stop and a daily kill switch
+enforced downstream.
 """
 
 import math
@@ -32,10 +33,12 @@ BULLS = [bull for bull, _ in PAIRS.values()]
 ALL_SYMBOLS = [sym for pair in PAIRS.values() for sym in pair]
 
 PARAMS = {
-    "signal_time": "10:00",
+    "signal_time": "09:55",  # start label of the bar ending at 10:00 ET
     "slice_frac": 0.24,
     "sleeve_slices": 4,
     "max_sleeves": 2,
+    "grade_b_range": 0.04,
+    "grade_b_slices": 2,
     "stop_pct": 0.05,
     "lock_trigger": 0.02,
     "trail_pct": 0.03,
@@ -70,12 +73,14 @@ def grade_of(z):
     return "A" if abs(z) == 3 else "B"
 
 
-def evaluate_family(bull, bear, daily_bull, bars_bull, signal_time="10:00"):
+def evaluate_family(bull, bear, daily_bull, bars_bull, signal_time=PARAMS["signal_time"]):
     """Score one family from its bull leg's three votes.
 
     daily_bull: completed sessions as (date, open, close) ascending, prior
     session last. bars_bull: today's 5-minute bars as (hhmm, open, high, low,
-    close) with ET labels starting "09:30".
+    close) with ET start labels from "09:30". The opening range and the
+    momentum vote are computed from the same completed bars (labels at or
+    before signal_time), even when entry is delayed.
     """
     if not daily_bull or not bars_bull:
         return None
@@ -90,12 +95,17 @@ def evaluate_family(bull, bear, daily_bull, bars_bull, signal_time="10:00"):
 
     reading_time = None
     reading = None
-    for label, _o, _h, _l, close in bars_bull:
-        if label <= signal_time:
-            reading_time = label
-            reading = close
-        else:
+    high = today_open
+    low = today_open
+    for label, _o, h, l, close in bars_bull:
+        if label > signal_time:
             break
+        reading_time = label
+        reading = close
+        if h > high:
+            high = h
+        if l < low:
+            low = l
 
     if reading_time is None or not reading:
         return None
@@ -103,6 +113,7 @@ def evaluate_family(bull, bear, daily_bull, bars_bull, signal_time="10:00"):
     prev_oc = prev_close / prev_open - 1.0
     gap = today_open / prev_close - 1.0
     r30 = reading / today_open - 1.0
+    opening_range = (high - low) / today_open
     z = sign(prev_oc) + sign(gap) + sign(r30)
     symbol = bull if z > 0 else bear
 
@@ -117,6 +128,7 @@ def evaluate_family(bull, bear, daily_bull, bars_bull, signal_time="10:00"):
         "prev_oc": prev_oc,
         "gap": gap,
         "r30": r30,
+        "opening_range": opening_range,
         "prev_close": prev_close,
         "today_open": today_open,
         "reading": reading,
@@ -138,7 +150,10 @@ def plan_for_day(ranked, equity, params=None):
 
     With at least one Grade A candidate the top two Grade-A families each get
     one sleeve (4 slices of 24% equity = 0.96x each, 1.92x ceiling); with none,
-    the top-ranked family gets one sleeve.
+    the top-ranked family gets one sleeve. On a Grade B day a candidate whose
+    opening range is at least grade_b_range has its slice count capped to
+    grade_b_slices. Unsafe config overrides (slice_frac <= 0 or > 0.25, or a
+    planned gross exposure <= 0 or > 2.0) return None.
     """
     if not ranked or equity <= 0:
         return None
@@ -147,8 +162,10 @@ def plan_for_day(ranked, equity, params=None):
     if params:
         p.update(params)
 
-    slice_notional = p["slice_frac"] * equity
-    target_notional = p["sleeve_slices"] * slice_notional
+    slice_frac = p["slice_frac"]
+    sleeve_slices = p["sleeve_slices"]
+    grade_b_range = p.get("grade_b_range", 0.04)
+    grade_b_slices = p.get("grade_b_slices", 2)
 
     grade_a = [c for c in ranked if c["grade"] == "A"]
     if grade_a:
@@ -158,17 +175,32 @@ def plan_for_day(ranked, equity, params=None):
         legs = [ranked[0]]
         grade = "B"
 
+    n_slices = sleeve_slices
+    if grade == "B" and grade_b_range > 0 and legs[0].get("opening_range", 0.0) >= grade_b_range:
+        n_slices = min(sleeve_slices, grade_b_slices)
+
+    n_legs = len(legs)
+    gross = slice_frac * n_slices * n_legs
+
+    if not (slice_frac > 0) or slice_frac > 0.25:
+        return None
+    if not (gross > 0) or gross > 2.0:
+        return None
+
+    slice_notional = slice_frac * equity
+    target_notional = n_slices * slice_notional
+
     out_legs = []
     for c in legs:
         leg = dict(c)
         leg["target_notional"] = target_notional
-        leg["n_slices"] = p["sleeve_slices"]
+        leg["n_slices"] = n_slices
         out_legs.append(leg)
 
     return {
         "grade": grade,
         "legs": out_legs,
-        "target_notional": target_notional * len(out_legs),
+        "target_notional": target_notional * n_legs,
         "slice_notional": slice_notional,
     }
 
@@ -183,18 +215,25 @@ def initial_stop(avg_entry, params=None):
 
 def next_stop(avg_entry, high_since_entry, current_stop, current_price, params=None):
     """Ratchet the trailing stop up once the session high reaches the lock
-    trigger above average cost, never down, never above 0.99 x current price."""
+    trigger above average cost (inclusively, tolerating floating-point
+    roundoff). The 0.99 x current-price cap limits new raises only; the stop
+    never loosens."""
     p = dict(PARAMS)
     if params:
         p.update(params)
 
-    if high_since_entry >= avg_entry * (1.0 + p["lock_trigger"]):
-        candidate = floor_cent(high_since_entry * (1.0 - p["trail_pct"]))
-    else:
-        candidate = current_stop
+    if not math.isfinite(current_price) or current_price <= 0:
+        return current_stop
+    if not math.isfinite(high_since_entry):
+        return current_stop
 
-    stop = max(current_stop, candidate)
-    stop = min(stop, floor_cent(current_price * 0.99))
+    lock = avg_entry * (1.0 + p["lock_trigger"])
+    armed = high_since_entry >= lock or math.isclose(high_since_entry, lock, rel_tol=1e-14)
+    if not armed:
+        return current_stop
+
+    candidate = floor_cent(high_since_entry * (1.0 - p["trail_pct"]))
+    stop = max(current_stop, min(candidate, floor_cent(current_price * 0.99)))
     return floor_cent(stop)
 
 
